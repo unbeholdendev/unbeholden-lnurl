@@ -54,17 +54,19 @@ func (n *notifications) NotifyPayment(client string, payment payments.Payment) {
 		"amount_msat": payment.AmountMsat, "fee_msat": payment.FeeMsat,
 		"payment_hash": payment.PaymentHash, "destination": payment.Destination,
 	}
+	ref := "voucher " + payment.ID
 	if client == "" {
 		data["voucher_id"] = payment.ID
 	} else {
 		data["client"], data["id"] = client, payment.ID
+		ref = client + " " + payment.ID
 	}
 	n.enqueue(webhook.Event{
 		ID: kind + "/" + client + "/" + payment.ID + "/" + strconv.FormatInt(payment.CreatedAt.UnixNano(), 10), Type: kind, OccurredAt: *payment.CompletedAt,
 		Data: data,
 	})
-	if n.ntfy != nil && client == "" && payment.Status == lightning.PaymentSucceeded {
-		n.ntfy.NotifyVoucher(payment.ID, payment.AmountMsat)
+	if n.ntfy != nil {
+		n.ntfy.NotifySent(payment.Status, payment.AmountMsat, payment.Destination, ref)
 	}
 }
 

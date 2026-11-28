@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"unbeholden-lnurl/internal/config"
@@ -57,10 +58,19 @@ func (n *Ntfy) NotifyPayment(invoice lightning.Settled) error {
 	return n.send("Payment received", body)
 }
 
-// NotifyVoucher sends a notification for a claimed withdraw voucher.
-func (n *Ntfy) NotifyVoucher(voucherID string, amountMsat int64) {
-	body := fmt.Sprintf("Voucher %s claimed (%d sats)", voucherID, amountMsat/1000)
-	n.sendOrLog("Voucher claimed", body)
+// NotifySent sends a notification for a completed outgoing payment. ref
+// names who made it. destination is shown only when it is a Lightning
+// Address, not an invoice.
+func (n *Ntfy) NotifySent(status lightning.PaymentStatus, amountMsat int64, destination, ref string) {
+	title, verb := "Payment sent", "Sent"
+	if status == lightning.PaymentFailed {
+		title, verb = "Payment failed", "Failed to send"
+	}
+	to := ""
+	if strings.Contains(destination, "@") {
+		to = " to " + destination
+	}
+	n.sendOrLog(title, fmt.Sprintf("%s %d sats%s (%s)", verb, amountMsat/1000, to, ref))
 }
 
 func (n *Ntfy) send(title, body string) error {

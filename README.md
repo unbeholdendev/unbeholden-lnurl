@@ -109,6 +109,8 @@ printf 'whsec_%s\n' "$(openssl rand -base64 32)"
 A voucher payout whose outcome is unknown sends nothing until the node reports it, and
 the voucher stays claimed unless it fails.
 
+ntfy, when configured, sends a message for each of these events.
+
 `payer_name` and `payer_identifier` are what the payer's wallet sent, and nothing
 checks them. They are empty when the wallet sent none. ntfy shows them after the
 comment. To get the comment or payer of a `payment.received` event, find the

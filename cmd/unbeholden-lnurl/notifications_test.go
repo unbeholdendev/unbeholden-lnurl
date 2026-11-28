@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,6 +13,7 @@ import (
 	"unbeholden-lnurl/internal/config"
 	"unbeholden-lnurl/internal/lightning"
 	"unbeholden-lnurl/internal/lnurl"
+	"unbeholden-lnurl/internal/notifier"
 	"unbeholden-lnurl/internal/payments"
 	"unbeholden-lnurl/internal/webhook"
 )
@@ -88,5 +92,41 @@ func TestNotifyInvoiceCreated_Payer(t *testing.T) {
 	}
 	if data := queued.Body.Data; data["comment"] != "hi" || data["payer_name"] != "Alice" || data["payer_identifier"] != "alice@example.com" {
 		t.Fatalf("data = %v", data)
+	}
+}
+
+func TestNotifyPayment_NtfyMatchesWebhookEvents(t *testing.T) {
+	messages := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		messages <- r.Header.Get("Title") + ": " + string(b)
+	}))
+	defer srv.Close()
+	queue, err := webhook.Open(t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &notifications{ntfy: notifier.NewNtfy(config.NtfyConfig{URL: srv.URL, Topic: "t"}), queue: queue}
+	now := time.Now()
+	for _, tc := range []struct {
+		client, id, destination string
+		status                  lightning.PaymentStatus
+		want                    string
+	}{
+		{"shop", "order-7", "bob@example.com", lightning.PaymentSucceeded, "Payment sent: Sent 21 sats to bob@example.com (shop order-7)"},
+		{"shop", "order-8", "lnbc210n1invoice", lightning.PaymentSucceeded, "Payment sent: Sent 21 sats (shop order-8)"},
+		{"shop", "order-9", "bob@example.com", lightning.PaymentFailed, "Payment failed: Failed to send 21 sats to bob@example.com (shop order-9)"},
+		{"", "tip", "lnbc210n1invoice", lightning.PaymentSucceeded, "Payment sent: Sent 21 sats (voucher tip)"},
+		{"", "tip", "lnbc210n1invoice", lightning.PaymentFailed, "Payment failed: Failed to send 21 sats (voucher tip)"},
+	} {
+		n.NotifyPayment(tc.client, payments.Payment{ID: tc.id, Status: tc.status, AmountMsat: 21000, Destination: tc.destination, CompletedAt: &now})
+		select {
+		case got := <-messages:
+			if got != tc.want {
+				t.Errorf("ntfy = %q, want %q", got, tc.want)
+			}
+		default:
+			t.Errorf("no ntfy for %s/%s %s", tc.client, tc.id, tc.status)
+		}
 	}
 }
