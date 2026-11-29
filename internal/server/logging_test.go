@@ -54,6 +54,22 @@ func TestRequestLogging_HidesVoucherToken(t *testing.T) {
 	}
 }
 
+func TestRequestLogging_HidesVerifyToken(t *testing.T) {
+	const pattern = "GET /.well-known/lnurlp/{username}/verify/{token}"
+	for _, tc := range []struct{ method, target, want string }{
+		{"GET", "/.well-known/lnurlp/alice/verify/test-token?trace=query-value", "path=/.well-known/lnurlp/alice/verify/{token}"},
+		{"POST", "/.well-known/lnurlp/alice/verify/test-token", "path=/.well-known/lnurlp/alice/verify/{token}"},
+		{"GET", "/.well-known/lnurlp/alice%2Fbob/%76erify/test%2Dtoken", "path=/.well-known/lnurlp/alice/bob/verify/{token}"},
+		{"GET", "/.well-known/lnurlp/alice/verify/test-token/extra", "path=/.well-known/lnurlp/alice/verify/{token}/extra"},
+		{"GET", "/.well-known/lnurlp/alice/invoice", "path=/.well-known/lnurlp/alice/invoice"},
+	} {
+		line := logRequest(t, pattern, tc.method, tc.target, http.StatusOK)
+		if strings.Contains(line, "test-token") || strings.Contains(line, "query-value") || !strings.Contains(line, tc.want+" ") {
+			t.Errorf("%s %s: expected %s, got %s", tc.method, tc.target, tc.want, line)
+		}
+	}
+}
+
 func TestStatusResponseWriter_DefaultStatus(t *testing.T) {
 	rw := &statusResponseWriter{ResponseWriter: httptest.NewRecorder()}
 	rw.Write([]byte("hello"))
