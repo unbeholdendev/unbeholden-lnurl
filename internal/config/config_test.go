@@ -567,3 +567,28 @@ payments:
 		})
 	}
 }
+
+func TestLoadRejectsDuplicateExpandedVoucherIDs(t *testing.T) {
+	for name, second := range map[string]string{
+		"explicit": "id: batch-001",
+		"batch":    "prefix: batch\n    count: 2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			yaml := lndYAML + `
+listen: "127.0.0.1:8080"
+state_dir: "/data"
+withdraw_secret: "12345678901234567890123456789012"
+withdraw:
+  - id: batch-001
+    domain: example.com
+    amount: 1000
+  - ` + second + `
+    domain: example.net
+    amount: 2000
+`
+			if _, err := Load(writeTestConfig(t, yaml)); err == nil || !strings.Contains(err.Error(), `duplicate voucher ID "batch-001"`) {
+				t.Fatalf("load error = %v, want duplicate voucher ID", err)
+			}
+		})
+	}
+}

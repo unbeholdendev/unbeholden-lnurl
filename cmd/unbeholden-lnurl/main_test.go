@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"unbeholden-lnurl/internal/config"
 	"unbeholden-lnurl/internal/lightning"
 	"unbeholden-lnurl/internal/notifier"
 )
@@ -232,4 +233,25 @@ func TestPrepareSettlementsModesAndBaseline(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRun_RejectsLockedPaymentState(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	lock, err := lockPaymentState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	cfg := &config.Config{StateDir: dir, Withdraw: []config.WithdrawConfig{{}}}
+	if err := run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "lock payment state directory") {
+		t.Fatalf("run error = %v, want lock conflict", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := lockPaymentState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Close()
 }

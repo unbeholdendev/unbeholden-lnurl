@@ -137,6 +137,9 @@ func invoice(t *testing.T, net *chaincfg.Params, amountMsat int64, extraFields .
 	if net.Name == "regtest" {
 		hrp = fmt.Sprintf("lnbcrt%dp", amountMsat*10)
 	}
+	if amountMsat == 0 {
+		hrp = "ln" + net.Bech32HRPSegwit
+	}
 	data := make([]byte, 7)
 	now := uint64(time.Now().Unix())
 	for i := 6; i >= 0; i-- {
@@ -442,5 +445,67 @@ func TestOnionWithdrawURLs(t *testing.T) {
 	resp := call(t, context.Background(), h.HandleFirst, "http://TEST.onion:80/lnurl/withdraw/"+voucher.Token, voucher.Token)
 	if resp["callback"] != "http://TEST.onion:80/lnurl/withdraw/"+voucher.Token+"/claim" {
 		t.Fatalf("callback = %v", resp["callback"])
+	}
+}
+
+func TestWithdraw_AmountlessInvoiceDoesNotReserve(t *testing.T) {
+	node := &fakeNode{}
+	path := filepath.Join(t.TempDir(), "state.json")
+	h := newWithdraw(t, node, path)
+	k1 := first(t, h)["k1"].(string)
+	pr := invoice(t, &chaincfg.MainNetParams, 0)
+	wantStatus(t, claimWith(t, context.Background(), h, k1, pr), "ERROR", "invalid invoice: invoice must specify an amount")
+	if node.payments != 0 || len(h.UnclaimedVouchers()) != 1 {
+		t.Fatal("amountless invoice reached payer or reserved voucher")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file should be absent, got %v", err)
+	}
+}
+
+func TestWithdraw_FailedReleaseKeepsClaim(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	node := &fakeNode{pay: func() (lightning.PaymentStatus, error) { return lightning.PaymentPending, nil }}
+	h := newWithdraw(t, node, path)
+	wantStatus(t, claim(t, h), "ERROR", "payment outcome unknown")
+	node.fail(testVoucher.ID, time.Now())
+
+	if err := os.Rename(dir, dir+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Rename(dir+"-moved", dir) })
+	if err := os.WriteFile(dir, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(dir) })
+	wantStatus(t, first(t, h), "ERROR", "this voucher has already been claimed")
+	if !claimedOnDisk(t, filepath.Join(dir+"-moved", "state.json")) {
+		t.Fatal("existing claim lost")
+	}
+}
+
+func TestWithdraw_UncertainReservationPreventsPayment(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	node := &fakeNode{}
+	h := newWithdraw(t, node, path)
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0700) })
+	wantStatus(t, claim(t, h), "ERROR", "failed to record claim")
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !claimedOnDisk(t, path) {
+		t.Fatal("expected the rename to take effect before the sync failure")
+	}
+	wantStatus(t, claim(t, h), "ERROR", "this voucher has already been claimed")
+	if node.payments != 0 {
+		t.Fatalf("payments = %d, want 0", node.payments)
 	}
 }

@@ -147,7 +147,30 @@ func connect(cfg *config.Config) (node, error) {
 	return client, nil
 }
 
+func lockPaymentState(dir string) (*os.File, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	state, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(state.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		state.Close()
+		return nil, err
+	}
+	return state, nil
+}
+
 func run(ctx context.Context, cfg *config.Config) error {
+	if len(cfg.Withdraw) > 0 || len(cfg.Payments.Clients) > 0 {
+		lock, err := lockPaymentState(cfg.StateDir)
+		if err != nil {
+			return fmt.Errorf("lock payment state directory %q: %w", cfg.StateDir, err)
+		}
+		defer lock.Close()
+	}
+
 	node, err := connect(cfg)
 	if err != nil {
 		return err

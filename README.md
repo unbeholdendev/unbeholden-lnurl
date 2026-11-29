@@ -184,6 +184,9 @@ Startup logs show only the unclaimed voucher count. To print their URLs and LNUR
 JSON, run `unbeholden-lnurl -config config.yaml -list-vouchers`. It reads the claim state
 and exits without connecting to the node. Treat its output as bearer secrets.
 
+Only one server with withdraw vouchers or payments enabled may use a state directory
+at a time. Stop it before starting another server on the same directory.
+
 ### Payments API
 
 Under `payments.clients`, give each application a name and a bearer token of at least

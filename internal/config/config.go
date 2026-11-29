@@ -424,6 +424,13 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("withdraw[%d]: amount must be positive", i)
 		}
 	}
+	seenVouchers := make(map[string]bool)
+	for _, voucher := range c.ExpandVouchers() {
+		if seenVouchers[voucher.ID] {
+			return fmt.Errorf("withdraw: duplicate voucher ID %q", voucher.ID)
+		}
+		seenVouchers[voucher.ID] = true
+	}
 	for name, addr := range c.Addresses {
 		if addr.MinSendable <= 0 {
 			return fmt.Errorf("addresses.%s.min_sendable must be positive", name)

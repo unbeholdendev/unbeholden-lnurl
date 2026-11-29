@@ -152,7 +152,7 @@ func (h *WithdrawHandler) HandleClaim(w http.ResponseWriter, r *http.Request) {
 	claimedAt := time.Now().UTC()
 	h.claimed[voucher.ID] = ClaimedInfo{ClaimedAt: claimedAt, AmountMsat: voucher.Amount}
 	err := h.saveStateLocked()
-	if err != nil {
+	if err != nil && !errors.Is(err, atomicfile.ErrUncertain) {
 		delete(h.claimed, voucher.ID)
 	}
 	h.mu.Unlock()
@@ -190,9 +190,9 @@ func (h *WithdrawHandler) claimedLocked(id string) bool {
 	if h.payer == nil || !h.payer.VoucherFailed(id, info.ClaimedAt) {
 		return true
 	}
-	delete(h.claimed, id)
-	if err := h.saveStateLocked(); err != nil {
+	if err := h.releaseLocked(id, info); err != nil {
 		slog.Error("withdraw release not saved", "voucher", id, "err", err)
+		return true
 	}
 	return false
 }
@@ -202,11 +202,20 @@ func (h *WithdrawHandler) claimedLocked(id string) bool {
 func (h *WithdrawHandler) release(id string, claimedAt time.Time) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.claimed[id].ClaimedAt.Equal(claimedAt) {
+	info, ok := h.claimed[id]
+	if !ok || !info.ClaimedAt.Equal(claimedAt) {
 		return nil
 	}
+	return h.releaseLocked(id, info)
+}
+
+func (h *WithdrawHandler) releaseLocked(id string, info ClaimedInfo) error {
 	delete(h.claimed, id)
-	return h.saveStateLocked()
+	if err := h.saveStateLocked(); err != nil {
+		h.claimed[id] = info
+		return err
+	}
+	return nil
 }
 
 // signK1 returns expiry as big-endian Unix seconds followed by a MAC binding
@@ -235,7 +244,7 @@ func (h *WithdrawHandler) verifyK1(voucherID, k1 string) error {
 }
 
 // validateBolt11 checks that payReq is an unexpired invoice for network whose
-// amount, if set, is expectedAmountMsat.
+// amount is expectedAmountMsat.
 func validateBolt11(payReq string, expectedAmountMsat int64, network *chaincfg.Params) error {
 	invoice, err := bolt11.Decode(payReq, network)
 	if err != nil {
@@ -244,10 +253,11 @@ func validateBolt11(payReq string, expectedAmountMsat int64, network *chaincfg.P
 	if time.Since(invoice.Timestamp) > invoice.Expiry {
 		return fmt.Errorf("invoice has expired")
 	}
-	if invoice.AmountMsat != nil {
-		if amount := int64(*invoice.AmountMsat); amount != expectedAmountMsat {
-			return fmt.Errorf("invoice amount %d msat does not match voucher amount %d msat", amount, expectedAmountMsat)
-		}
+	if invoice.AmountMsat == nil {
+		return errors.New("invoice must specify an amount")
+	}
+	if amount := int64(*invoice.AmountMsat); amount != expectedAmountMsat {
+		return fmt.Errorf("invoice amount %d msat does not match voucher amount %d msat", amount, expectedAmountMsat)
 	}
 	return nil
 }
@@ -275,7 +285,7 @@ func (h *WithdrawHandler) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(h.statePath, data)
+	return atomicfile.WriteDurable(h.statePath, data)
 }
 
 // UnclaimedVouchers returns all vouchers that have not been claimed, with their full URLs.
