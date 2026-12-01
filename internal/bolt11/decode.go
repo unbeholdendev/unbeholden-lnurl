@@ -25,6 +25,8 @@ type Invoice struct {
 	Expiry          time.Duration
 }
 
+const maxAmountMsat = 21_000_000 * 100_000_000 * 1000
+
 // Decode checks the invoice checksum, signature, network and required fields.
 func Decode(paymentRequest string, network *chaincfg.Params) (Invoice, error) {
 	var invoice Invoice
@@ -81,8 +83,8 @@ func Decode(paymentRequest string, network *chaincfg.Params) (Invoice, error) {
 			}
 			n *= uint64(multiplier)
 		}
-		if n > math.MaxInt64 {
-			return invoice, fmt.Errorf("amount overflow")
+		if n > maxAmountMsat {
+			return invoice, fmt.Errorf("amount exceeds 21 million bitcoin")
 		}
 		value := int64(n)
 		invoice.AmountMsat = &value

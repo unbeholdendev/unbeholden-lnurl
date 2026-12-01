@@ -156,13 +156,15 @@ func TestSendPayment_Outcomes(t *testing.T) {
 		wantErr    bool
 		wantFailed bool
 	}{
-		"succeeded":    {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight, {Status: lnrpc.Payment_SUCCEEDED, PaymentPreimage: "0102", FeeMsat: 7}}}},
-		"failed":       {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight, {Status: lnrpc.Payment_FAILED}}}, wantErr: true, wantFailed: true},
-		"stream error": {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight}, err: io.ErrUnexpectedEOF}, wantErr: true},
+		"succeeded":     {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight, {Status: lnrpc.Payment_SUCCEEDED, PaymentPreimage: "0102", FeeMsat: 7}}}},
+		"failed":        {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight, {Status: lnrpc.Payment_FAILED}}}, wantErr: true, wantFailed: true},
+		"stream error":  {router: &fakeRouter{updates: []*lnrpc.Payment{inFlight}, err: io.ErrUnexpectedEOF}, wantErr: true},
+		"already paid":  {router: &fakeRouter{err: status.Error(codes.AlreadyExists, "invoice is already paid")}, wantErr: true, wantFailed: true},
+		"in transition": {router: &fakeRouter{err: status.Error(codes.AlreadyExists, "payment is in transition")}, wantErr: true, wantFailed: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			payment, err := (&Client{router: tc.router}).SendPayment(context.Background(), "lnbc", 10000)
+			payment, err := (&Client{router: tc.router}).SendPayment(context.Background(), "lnbc", []byte("hash"), 10000)
 			if (err != nil) != tc.wantErr || errors.Is(err, lightning.ErrPaymentFailed) != tc.wantFailed {
 				t.Fatalf("err = %v, want error %v, definite failure %v", err, tc.wantErr, tc.wantFailed)
 			}
@@ -179,14 +181,15 @@ func TestLookupPayment(t *testing.T) {
 		want   lightning.PaymentStatus
 		err    error
 	}{
-		"in flight": {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_IN_FLIGHT}}}, want: lightning.PaymentPending},
-		"succeeded": {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_SUCCEEDED, PaymentPreimage: "0102"}}}, want: lightning.PaymentSucceeded},
-		"failed":    {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_FAILED}}}, want: lightning.PaymentFailed},
-		"unknown":   {router: &fakeRouter{err: status.Error(codes.NotFound, "payment isn't initiated")}, err: lightning.ErrPaymentNotFound},
+		"in flight":     {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_IN_FLIGHT, PaymentRequest: "lnbc1"}}}, want: lightning.PaymentPending},
+		"succeeded":     {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_SUCCEEDED, PaymentPreimage: "0102", PaymentRequest: "lnbc1"}}}, want: lightning.PaymentSucceeded},
+		"failed":        {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_FAILED, PaymentRequest: "lnbc1"}}}, want: lightning.PaymentFailed},
+		"unknown":       {router: &fakeRouter{err: status.Error(codes.NotFound, "payment isn't initiated")}, err: lightning.ErrPaymentNotFound},
+		"other request": {router: &fakeRouter{updates: []*lnrpc.Payment{{Status: lnrpc.Payment_SUCCEEDED, PaymentPreimage: "0102", PaymentRequest: "lnbc2"}}}, err: lightning.ErrPaymentNotFound},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			payment, err := (&Client{router: tc.router}).LookupPayment(context.Background(), []byte("hash"))
+			payment, err := (&Client{router: tc.router}).LookupPayment(context.Background(), []byte("hash"), "LNBC1")
 			if !errors.Is(err, tc.err) || payment.Status != tc.want {
 				t.Fatalf("LookupPayment = %+v, %v; want %s, %v", payment, err, tc.want, tc.err)
 			}

@@ -92,7 +92,7 @@ func TestRegtest(t *testing.T) {
 				t.Run("AddressOptionsAndVerificationSurviveRestart", func(t *testing.T) { testAddress(t, n, binary, node) })
 				t.Run("ConfiguredRateLimitAndProxyTrust", func(t *testing.T) { testRateLimit(t, binary, node) })
 				t.Run("WithdrawClaimSurvivesRestart", func(t *testing.T) { testWithdraw(t, n, binary, node) })
-				t.Run("PaymentsReconcileAfterRestart", func(t *testing.T) { testPayments(t, n, binary, node) })
+				t.Run("PaymentsReconcileAfterRestart", func(t *testing.T) { testPayments(t, n, binary, node, backend) })
 				t.Run("ZapRecoveryWithoutNotifications", func(t *testing.T) { testZap(t, n, binary, node) })
 			})
 		}
@@ -562,7 +562,7 @@ func (s *service) payments(t *testing.T, method, path, body string) (int, map[st
 	return resp.StatusCode, got
 }
 
-func testPayments(t *testing.T, n *network, binary, node string) {
+func testPayments(t *testing.T, n *network, binary, node, backend string) {
 	s := newService(t, binary, node, `
 payments:
   clients:
@@ -608,6 +608,16 @@ payments:
 	}
 	if _, got := s.payments(t, "GET", "/payments/never-sent", ""); got["status"] != "failed" {
 		t.Fatalf("payment unknown to the node: %v", got)
+	}
+
+	elsewhere := n.invoice(t, 1000)
+	if backend == "lnd" {
+		run(t, n.lnd, "payinvoice", "--force", elsewhere)
+	} else {
+		run(t, n.receiver, "-k", "pay", "bolt11="+elsewhere)
+	}
+	if code, got := s.payments(t, "POST", "/payments", fmt.Sprintf(`{"id":"paid-elsewhere","invoice":%q}`, elsewhere)); code != 200 || got["status"] != "failed" || got["preimage"] != nil {
+		t.Fatalf("invoice the node paid outside the service: %d %v", code, got)
 	}
 }
 

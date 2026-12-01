@@ -3,10 +3,12 @@ package lnurl
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -103,5 +105,34 @@ func TestResolver_RequiresHTTPS(t *testing.T) {
 	proxied := NewResolver(&url.URL{Scheme: "socks5", Host: "127.0.0.1:9050"}, &chaincfg.MainNetParams)
 	if _, err := proxied.endpoint("http://example.onion/cb"); err != nil {
 		t.Errorf("onion over proxy: %v", err)
+	}
+}
+
+func TestResolver_RefusesPrivateAddresses(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			conn.Close()
+		}
+	}()
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	r := NewResolver(nil, &chaincfg.MainNetParams)
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		if _, err := r.Invoice(context.Background(), "alice@"+host+":"+port, 21000, ""); err == nil {
+			t.Errorf("%s: resolved", host)
+		}
+	}
+	if n := accepted.Load(); n != 0 {
+		t.Fatalf("connected to a loopback address %d times", n)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/chaincfg"
@@ -111,9 +112,10 @@ func (c *Client) LookupInvoice(ctx context.Context, paymentHash []byte) (lightni
 
 // SendPayment pays a BOLT-11 invoice, spending at most maxFeeMsat in fees.
 // An error wrapping lightning.ErrPaymentFailed means the payment definitely
-// failed; any other error leaves the outcome unknown. Cancelling ctx stops
-// waiting but does not stop the payment.
-func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int64) (lightning.Payment, error) {
+// failed or LND has already paid or is paying the hash; any other error leaves
+// the outcome unknown. Cancelling ctx stops waiting but does not stop the
+// payment.
+func (c *Client) SendPayment(ctx context.Context, bolt11 string, _ []byte, maxFeeMsat int64) (lightning.Payment, error) {
 	stream, err := c.router.SendPaymentV2(ctx, &routerrpc.SendPaymentRequest{
 		PaymentRequest: bolt11,
 		TimeoutSeconds: 60,
@@ -125,6 +127,9 @@ func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int6
 	}
 	for {
 		update, err := stream.Recv()
+		if status.Code(err) == codes.AlreadyExists {
+			return lightning.Payment{}, fmt.Errorf("%w: %w", lightning.ErrPaymentFailed, err)
+		}
 		if err != nil {
 			return lightning.Payment{}, fmt.Errorf("recv payment update: %w", err)
 		}
@@ -140,9 +145,10 @@ func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int6
 	}
 }
 
-// LookupPayment returns the outgoing payment for paymentHash, or
-// lightning.ErrPaymentNotFound.
-func (c *Client) LookupPayment(ctx context.Context, paymentHash []byte) (lightning.Payment, error) {
+// LookupPayment returns the outgoing payment of bolt11, whose hash is
+// paymentHash, or lightning.ErrPaymentNotFound. An empty bolt11 matches any
+// payment of the hash.
+func (c *Client) LookupPayment(ctx context.Context, paymentHash []byte, bolt11 string) (lightning.Payment, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := c.router.TrackPaymentV2(ctx, &routerrpc.TrackPaymentRequest{PaymentHash: paymentHash})
@@ -155,6 +161,9 @@ func (c *Client) LookupPayment(ctx context.Context, paymentHash []byte) (lightni
 	}
 	if err != nil {
 		return lightning.Payment{}, fmt.Errorf("track payment: %w", err)
+	}
+	if bolt11 != "" && !strings.EqualFold(payment.PaymentRequest, bolt11) {
+		return lightning.Payment{}, lightning.ErrPaymentNotFound
 	}
 	return toPayment(payment)
 }

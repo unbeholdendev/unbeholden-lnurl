@@ -118,32 +118,42 @@ func TestSendPayment_Outcomes(t *testing.T) {
 		}
 		return ok(map[string]any{"pays": p})
 	}
+	completed := ok(map[string]any{"status": "complete", "payment_preimage": preimage, "amount_msat": 1000, "amount_sent_msat": 1007})
 	cases := map[string]struct {
 		replies    map[string][]reply
 		wantErr    bool
 		wantFailed bool
 	}{
-		"complete":              {replies: map[string][]reply{"pay": {ok(map[string]any{"status": "complete", "payment_preimage": preimage, "amount_msat": 1000, "amount_sent_msat": 1007})}}},
-		"pending":               {replies: map[string][]reply{"pay": {ok(map[string]string{"status": "pending"})}}, wantErr: true},
-		"failed, nothing sent":  {replies: map[string][]reply{"pay": {noRoute}, "listpays": {pays()}}, wantErr: true, wantFailed: true},
-		"failed, parts failed":  {replies: map[string][]reply{"pay": {noRoute}, "listpays": {pays("failed", "failed")}}, wantErr: true, wantFailed: true},
-		"error, part pending":   {replies: map[string][]reply{"pay": {noRoute}, "listpays": {pays("failed", "pending")}}, wantErr: true},
-		"error, part complete":  {replies: map[string][]reply{"pay": {noRoute}, "listpays": {pays("failed", "complete")}}},
-		"error, listpays fails": {replies: map[string][]reply{"pay": {noRoute}, "listpays": {rpcFail(-1, "boom")}}, wantErr: true},
-		"not an RPC error":      {replies: map[string][]reply{"pay": {{http.StatusBadGateway, "proxy down"}}}, wantErr: true},
+		"complete":                 {replies: map[string][]reply{"listpays": {pays()}, "pay": {completed}}},
+		"pending":                  {replies: map[string][]reply{"listpays": {pays()}, "pay": {ok(map[string]string{"status": "pending"})}}, wantErr: true},
+		"failed, nothing sent":     {replies: map[string][]reply{"listpays": {pays(), pays()}, "pay": {noRoute}}, wantErr: true, wantFailed: true},
+		"failed, parts failed":     {replies: map[string][]reply{"listpays": {pays(), pays("failed", "failed")}, "pay": {noRoute}}, wantErr: true, wantFailed: true},
+		"error, part pending":      {replies: map[string][]reply{"listpays": {pays(), pays("failed", "pending")}, "pay": {noRoute}}, wantErr: true},
+		"error, part complete":     {replies: map[string][]reply{"listpays": {pays(), pays("failed", "complete")}, "pay": {noRoute}}},
+		"error, listpays fails":    {replies: map[string][]reply{"listpays": {pays(), rpcFail(-1, "boom")}, "pay": {noRoute}}, wantErr: true},
+		"not an RPC error":         {replies: map[string][]reply{"listpays": {pays()}, "pay": {{http.StatusBadGateway, "proxy down"}}}, wantErr: true},
+		"earlier attempt failed":   {replies: map[string][]reply{"listpays": {pays("failed")}, "pay": {completed}}},
+		"hash already paid":        {replies: map[string][]reply{"listpays": {pays("failed", "complete")}}, wantErr: true, wantFailed: true},
+		"hash already being paid":  {replies: map[string][]reply{"listpays": {pays("pending")}}, wantErr: true, wantFailed: true},
+		"earlier payments unknown": {replies: map[string][]reply{"listpays": {rpcFail(-1, "boom")}}, wantErr: true, wantFailed: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f, c := newFakeNode(t, tc.replies)
-			payment, err := c.SendPayment(context.Background(), "lnbc1", 10000)
+			payment, err := c.SendPayment(context.Background(), "lnbc1", []byte{0xab}, 10000)
 			if (err != nil) != tc.wantErr || errors.Is(err, lightning.ErrPaymentFailed) != tc.wantFailed {
 				t.Fatalf("err = %v, want error %v, definite failure %v", err, tc.wantErr, tc.wantFailed)
 			}
 			if err == nil && (payment.Status != lightning.PaymentSucceeded || hex.EncodeToString(payment.Preimage) != preimage) {
 				t.Fatalf("payment = %+v", payment)
 			}
-			if got := f.calls[0]["maxfee"]; got != float64(10000) {
-				t.Errorf("maxfee = %v, want 10000 msat", got)
+			if f.calls[0]["method"] != "listpays" || f.calls[0]["payment_hash"] != "ab" {
+				t.Errorf("first call = %v, want listpays for the hash", f.calls[0])
+			}
+			for _, call := range f.calls {
+				if call["method"] == "pay" && call["maxfee"] != float64(10000) {
+					t.Errorf("maxfee = %v, want 10000 msat", call["maxfee"])
+				}
 			}
 		})
 	}
@@ -156,15 +166,17 @@ func TestLookupPayment(t *testing.T) {
 		want lightning.PaymentStatus
 		err  error
 	}{
-		"unknown":  {err: lightning.ErrPaymentNotFound},
-		"pending":  {pays: []map[string]any{{"status": "failed"}, {"status": "pending"}}, want: lightning.PaymentPending},
-		"failed":   {pays: []map[string]any{{"status": "failed"}}, want: lightning.PaymentFailed},
-		"complete": {pays: []map[string]any{{"status": "failed"}, {"status": "complete", "preimage": preimage, "amount_msat": 5000, "amount_sent_msat": 5012}}, want: lightning.PaymentSucceeded},
+		"unknown":       {err: lightning.ErrPaymentNotFound},
+		"pending":       {pays: []map[string]any{{"status": "failed", "bolt11": "lnbc1"}, {"status": "pending", "bolt11": "lnbc1"}}, want: lightning.PaymentPending},
+		"failed":        {pays: []map[string]any{{"status": "failed", "bolt11": "lnbc1"}}, want: lightning.PaymentFailed},
+		"complete":      {pays: []map[string]any{{"status": "failed", "bolt11": "lnbc1"}, {"status": "complete", "bolt11": "lnbc1", "preimage": preimage, "amount_msat": 5000, "amount_sent_msat": 5012}}, want: lightning.PaymentSucceeded},
+		"other request": {pays: []map[string]any{{"status": "complete", "bolt11": "lnbc2", "preimage": preimage}}, err: lightning.ErrPaymentNotFound},
+		"ours failed":   {pays: []map[string]any{{"status": "failed", "bolt11": "lnbc1"}, {"status": "complete", "bolt11": "lnbc2", "preimage": preimage}}, want: lightning.PaymentFailed},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f, c := newFakeNode(t, map[string][]reply{"listpays": {ok(map[string]any{"pays": tc.pays})}})
-			payment, err := c.LookupPayment(context.Background(), []byte{0xab})
+			payment, err := c.LookupPayment(context.Background(), []byte{0xab}, "LNBC1")
 			if !errors.Is(err, tc.err) || payment.Status != tc.want {
 				t.Fatalf("LookupPayment = %+v, %v; want %s, %v", payment, err, tc.want, tc.err)
 			}

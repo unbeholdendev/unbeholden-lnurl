@@ -216,8 +216,9 @@ curl -H "Authorization: Bearer $TOKEN" https://pay.internal/payments \
 The client chooses `id`: 1 to 64 letters, digits or `._:-`, unique among its own payments.
 Sending the same request again returns the existing payment and pays nothing. Reusing an
 `id` for a different request returns 409. Invoices must carry an amount. The server
-fetches a Lightning Address over HTTPS, or through `outbound_proxy` for an onion address,
-and rejects an invoice whose amount or description hash does not match.
+fetches a Lightning Address over HTTPS from public addresses only, or through
+`outbound_proxy`, which an onion address needs. It rejects an invoice whose amount or
+description hash does not match.
 
 The request waits up to 2 minutes and returns the payment:
 
@@ -235,7 +236,8 @@ The request waits up to 2 minutes and returns the payment:
 }
 ```
 
-`status` is `pending`, `succeeded` or `failed`. While a payment is pending, `GET
+`status` is `pending`, `succeeded` or `failed`. A payment fails without sending anything
+when the node has already paid or is paying the invoice's payment hash. While a payment is pending, `GET
 /payments/{id}` asks the node for its outcome; the server also checks pending payments at
 startup and every minute. `GET /payments?since=2026-11-01T00:00:00Z` lists the client's payments created
 since that time, oldest first, under `payments`.
@@ -257,10 +259,10 @@ holds it in the clear. Generate one with `openssl rand -hex 32`.
 Receipts go to the relays the zap request names, over `wss://` and to public addresses
 only. A relay that refuses one is not retried.
 
-Set `outbound_proxy: "socks5://127.0.0.1:9050"` to send ntfy requests, webhook deliveries and relay
-publishing through a SOCKS5 proxy. The node connection is unchanged. The proxy resolves
-relay names and must enforce any address restrictions; the server's public-address
-check applies only to direct relay connections.
+Set `outbound_proxy: "socks5://127.0.0.1:9050"` to send ntfy requests, webhook deliveries, relay
+publishing and Lightning Address lookups through a SOCKS5 proxy. The node connection is
+unchanged. The proxy resolves relay and address names and must enforce any address
+restrictions; the server's public-address check applies only to direct connections.
 
 ### Behind a reverse proxy
 

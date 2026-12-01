@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,15 +32,17 @@ const (
 var preimage = make([]byte, 32)
 
 type fakeNode struct {
-	mu      sync.Mutex
-	send    func(bolt11 string) (lightning.Payment, error)
-	lookups map[string]lightning.Payment
-	sent    []string
-	maxFees []int64
-	ctxErrs []error
+	mu       sync.Mutex
+	send     func(bolt11 string) (lightning.Payment, error)
+	lookups  map[string]lightning.Payment
+	onLookup func()
+	lookedUp []string
+	sent     []string
+	maxFees  []int64
+	ctxErrs  []error
 }
 
-func (f *fakeNode) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int64) (lightning.Payment, error) {
+func (f *fakeNode) SendPayment(ctx context.Context, bolt11 string, _ []byte, maxFeeMsat int64) (lightning.Payment, error) {
 	f.mu.Lock()
 	f.sent = append(f.sent, bolt11)
 	f.ctxErrs = append(f.ctxErrs, ctx.Err())
@@ -51,9 +55,13 @@ func (f *fakeNode) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat in
 	return lightning.Payment{Status: lightning.PaymentSucceeded, Preimage: preimage, FeeMsat: 3}, nil
 }
 
-func (f *fakeNode) LookupPayment(_ context.Context, hash []byte) (lightning.Payment, error) {
+func (f *fakeNode) LookupPayment(_ context.Context, hash []byte, bolt11 string) (lightning.Payment, error) {
+	if f.onLookup != nil {
+		f.onLookup()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lookedUp = append(f.lookedUp, bolt11)
 	payment, ok := f.lookups[hex.EncodeToString(hash)]
 	if !ok {
 		return lightning.Payment{}, lightning.ErrPaymentNotFound
@@ -65,7 +73,7 @@ type fakeResolver struct{ invoice string }
 
 func (f fakeResolver) Invoice(_ context.Context, address string, amountMsat int64, comment string) (string, error) {
 	if address != "alice@example.com" {
-		return "", errors.New("unknown address")
+		return "", errors.New("fetch 10.0.0.1: connection refused")
 	}
 	return f.invoice, nil
 }
@@ -178,8 +186,15 @@ func TestPay_Address(t *testing.T) {
 	if code != 200 || got["status"] != "succeeded" || got["destination"] != "alice@example.com" {
 		t.Fatalf("pay address: %d %v", code, got)
 	}
-	if code, got := h.do("POST", "/payments", shopToken, `{"id":"tip2","address":"bob@example.com","amount_msat":5000}`); code != 502 || len(h.node.sent) != 1 {
+	if code, got := h.do("POST", "/payments", shopToken, `{"id":"tip2","address":"bob@example.com","amount_msat":5000}`); code != 502 || len(h.node.sent) != 1 || strings.Contains(got["error"].(string), "10.0.0.1") {
 		t.Fatalf("unresolvable address: %d %v", code, got)
+	}
+	h.node.send = func(string) (lightning.Payment, error) { return lightning.Payment{}, errors.New("connection reset") }
+	h.resolver.invoice = invoice(2, 5000)
+	h.do("POST", "/payments", shopToken, `{"id":"tip3","address":"alice@example.com","amount_msat":5000}`)
+	h.do("GET", "/payments/tip3", shopToken, "")
+	if len(h.node.lookedUp) != 1 || h.node.lookedUp[0] != h.resolver.invoice {
+		t.Fatalf("looked up %q, want the resolved invoice", h.node.lookedUp)
 	}
 }
 
@@ -448,5 +463,60 @@ func TestRun_ReconcilesPendingPayments(t *testing.T) {
 	}
 	if len(h.notifier.events) != 1 || h.notifier.events[0] != (notified{"", lightning.PaymentFailed}) {
 		t.Fatalf("notified %v", h.notifier.events)
+	}
+}
+
+func TestPay_BudgetCountsHugeAmounts(t *testing.T) {
+	h := newHarness(t, map[string]config.PaymentClient{"shop": {Token: shopToken, DailyBudget: 100000, MaxFee: math.MaxInt64}})
+	if code, got := h.pay(shopToken, "a", invoice(1, 1000)); code != 403 {
+		t.Fatalf("maximum fee beyond the budget: %d %v", code, got)
+	}
+
+	h = newHarness(t, map[string]config.PaymentClient{"shop": {Token: shopToken, DailyBudget: 100000, MaxFee: 1000}})
+	state := stateFile{Payments: []*record{{
+		Client: "shop", MaxFeeMsat: 1000,
+		Payment: Payment{ID: "huge", Status: lightning.PaymentPending, AmountMsat: math.MaxInt64, PaymentHash: hash(9), CreatedAt: time.Now().UTC()},
+	}}}
+	data, _ := json.Marshal(state)
+	if err := os.WriteFile(h.path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.restart()
+	if code, got := h.pay(shopToken, "next", invoice(1, 1000)); code != 403 {
+		t.Fatalf("budget ignored a huge pending payment: %d %v", code, got)
+	}
+}
+
+func TestRun_StaleLookupLeavesNewerPayout(t *testing.T) {
+	h := newHarness(t, nil)
+	h.node.send = func(string) (lightning.Payment, error) { return lightning.Payment{}, errors.New("connection reset") }
+	if status, _ := h.handler.PayVoucher(context.Background(), "tip", invoice(1, 1000), 1000); status != lightning.PaymentPending {
+		t.Fatalf("unknown outcome: %v", status)
+	}
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var lookups atomic.Int32
+	h.node.onLookup = func() {
+		if lookups.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+	}
+	go func() {
+		h.handler.reconcile(context.Background())
+		close(done)
+	}()
+	<-started
+	h.node.mu.Lock()
+	h.node.lookups[hash(1)] = lightning.Payment{Status: lightning.PaymentFailed}
+	h.node.mu.Unlock()
+	h.handler.reconcile(context.Background())
+	retried := time.Now()
+	if status, _ := h.handler.PayVoucher(context.Background(), "tip", invoice(2, 1000), 1000); status != lightning.PaymentPending {
+		t.Fatalf("second payout: %v", status)
+	}
+	close(release)
+	<-done
+	if h.handler.VoucherFailed("tip", retried) {
+		t.Fatal("an earlier payout's lookup failed the newer payout")
 	}
 }

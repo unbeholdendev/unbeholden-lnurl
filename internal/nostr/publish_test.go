@@ -72,7 +72,7 @@ func TestNewPublisher_RefusesNonPublicAddresses(t *testing.T) {
 		"[fd00::1]:443":         false,
 		"[::ffff:10.0.0.1]:443": false,
 	} {
-		if err := publicOnly("tcp", addr, nil); (err == nil) != public {
+		if err := PublicOnly("tcp", addr, nil); (err == nil) != public {
 			t.Errorf("%s: err = %v, want public %v", addr, err, public)
 		}
 	}

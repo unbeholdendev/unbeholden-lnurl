@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/netip"
 	"os"
@@ -41,12 +42,15 @@ var paymentID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 
 // Node pays invoices and reports on payments.
 type Node interface {
-	// SendPayment pays bolt11, spending at most maxFeeMsat in fees. An error
-	// wrapping lightning.ErrPaymentFailed means the payment definitely failed;
-	// any other error leaves it unknown.
-	SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int64) (lightning.Payment, error)
-	// LookupPayment returns lightning.ErrPaymentNotFound for an unknown hash.
-	LookupPayment(ctx context.Context, paymentHash []byte) (lightning.Payment, error)
+	// SendPayment pays bolt11, whose hash is paymentHash, spending at most
+	// maxFeeMsat in fees. An error wrapping lightning.ErrPaymentFailed means
+	// the payment definitely failed, or that the node has already paid or is
+	// paying the hash; any other error leaves it unknown.
+	SendPayment(ctx context.Context, bolt11 string, paymentHash []byte, maxFeeMsat int64) (lightning.Payment, error)
+	// LookupPayment returns the node's payment of bolt11, whose hash is
+	// paymentHash, or lightning.ErrPaymentNotFound. An empty bolt11 matches
+	// any payment of the hash.
+	LookupPayment(ctx context.Context, paymentHash []byte, bolt11 string) (lightning.Payment, error)
 }
 
 // Resolver fetches invoices from Lightning Addresses.
@@ -80,17 +84,27 @@ type record struct {
 	// another payment reusing the ID.
 	Request    string `json:"request"`
 	MaxFeeMsat int64  `json:"max_fee_msat"`
+	// Invoice is empty in records saved before it was added.
+	Invoice string `json:"invoice,omitempty"`
 }
 
 // spent is what the record counts against the daily budget.
 func (r *record) spent() int64 {
 	switch r.Status {
 	case lightning.PaymentSucceeded:
-		return r.AmountMsat + r.FeeMsat
+		return add(r.AmountMsat, r.FeeMsat)
 	case lightning.PaymentPending:
-		return r.AmountMsat + r.MaxFeeMsat
+		return add(r.AmountMsat, r.MaxFeeMsat)
 	}
 	return 0
+}
+
+// add returns a+b, or math.MaxInt64 if that overflows.
+func add(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 type key struct{ client, id string }
@@ -249,7 +263,8 @@ func (h *Handler) handlePay(w http.ResponseWriter, r *http.Request, c client) {
 		var err error
 		invoice, err = h.resolver.Invoice(r.Context(), req.Address, req.AmountMsat, req.Comment)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
+			slog.Warn("resolve Lightning Address", "client", c.name, "id", req.ID, "address", req.Address, "err", err)
+			writeError(w, http.StatusBadGateway, "could not get an invoice from the address")
 			return
 		}
 		destination = req.Address
@@ -287,7 +302,7 @@ func (h *Handler) handlePay(w http.ResponseWriter, r *http.Request, c client) {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	if err := h.budgetLocked(c, amount+maxFee); err != nil {
+	if err := h.budgetLocked(c, add(amount, maxFee)); err != nil {
 		h.mu.Unlock()
 		writeError(w, http.StatusForbidden, err.Error())
 		return
@@ -304,8 +319,9 @@ func (h *Handler) handlePay(w http.ResponseWriter, r *http.Request, c client) {
 		Client:     c.name,
 		Request:    string(fingerprint),
 		MaxFeeMsat: maxFee,
+		Invoice:    invoice,
 	}
-	payment, err := h.sendLocked(r.Context(), k, rec, invoice)
+	payment, err := h.sendLocked(r.Context(), k, rec)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to record payment")
 		return
@@ -341,7 +357,8 @@ func (h *Handler) PayVoucher(ctx context.Context, id, bolt11Invoice string, amou
 			CreatedAt:   time.Now().UTC(),
 		},
 		MaxFeeMsat: maxFee,
-	}, bolt11Invoice)
+		Invoice:    bolt11Invoice,
+	})
 	return payment.Status, err
 }
 
@@ -354,9 +371,9 @@ func (h *Handler) VoucherFailed(id string, since time.Time) bool {
 	return ok && rec.Status == lightning.PaymentFailed && !rec.CreatedAt.Before(since)
 }
 
-// sendLocked saves pending rec as payment k, releases h.mu and pays invoice.
-// It returns an error, having sent nothing, if rec cannot be saved.
-func (h *Handler) sendLocked(ctx context.Context, k key, rec *record, invoice string) (Payment, error) {
+// sendLocked saves pending rec as payment k, releases h.mu and pays it. It
+// returns an error, having sent nothing, if rec cannot be saved.
+func (h *Handler) sendLocked(ctx context.Context, k key, rec *record) (Payment, error) {
 	previous, replaced := h.records[k]
 	h.records[k] = rec
 	if err := h.saveLocked(); err != nil {
@@ -374,7 +391,8 @@ func (h *Handler) sendLocked(ctx context.Context, k key, rec *record, invoice st
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lnurl.PayTimeout)
 	defer cancel()
-	payment, err := h.node.SendPayment(ctx, invoice, rec.MaxFeeMsat)
+	hash, _ := hex.DecodeString(rec.PaymentHash)
+	payment, err := h.node.SendPayment(ctx, rec.Invoice, hash, rec.MaxFeeMsat)
 	switch {
 	case errors.Is(err, lightning.ErrPaymentFailed):
 		slog.Warn("payment failed", "client", k.client, "id", k.id, "err", err)
@@ -385,8 +403,7 @@ func (h *Handler) sendLocked(ctx context.Context, k key, rec *record, invoice st
 	}
 	h.mu.Lock()
 	delete(h.inFlight, k)
-	h.mu.Unlock()
-	return h.complete(k, payment), nil
+	return h.completeLocked(k, rec, payment), nil
 }
 
 func (req payRequest) validate() error {
@@ -461,20 +478,19 @@ func (h *Handler) budgetLocked(c client, cost int64) error {
 	var spent int64
 	for _, rec := range h.records {
 		if rec.Client == c.name && (rec.Status == lightning.PaymentPending || rec.CreatedAt.After(since)) {
-			spent += rec.spent()
+			spent = add(spent, rec.spent())
 		}
 	}
-	if spent+cost > budget {
+	if add(spent, cost) > budget {
 		return fmt.Errorf("payment and maximum fee of %d msat exceed the remaining daily budget of %d msat", cost, max(budget-spent, 0))
 	}
 	return nil
 }
 
-// complete records the node's outcome for payment k and returns the payment.
-func (h *Handler) complete(k key, payment lightning.Payment) Payment {
-	h.mu.Lock()
-	rec := h.records[k]
-	if rec.Status != lightning.PaymentPending || payment.Status == lightning.PaymentPending {
+// completeLocked records the node's outcome for rec, unless rec is no longer
+// payment k or is being sent, releases h.mu and returns the payment.
+func (h *Handler) completeLocked(k key, rec *record, payment lightning.Payment) Payment {
+	if h.records[k] != rec || h.inFlight[k] || rec.Status != lightning.PaymentPending || payment.Status == lightning.PaymentPending {
 		defer h.mu.Unlock()
 		return rec.Payment
 	}
@@ -506,10 +522,10 @@ func (h *Handler) refresh(ctx context.Context, k key) Payment {
 		return rec.Payment
 	}
 	hash, _ := hex.DecodeString(rec.PaymentHash)
-	created := rec.CreatedAt
+	created, invoice := rec.CreatedAt, rec.Invoice
 	h.mu.Unlock()
 
-	payment, err := h.node.LookupPayment(ctx, hash)
+	payment, err := h.node.LookupPayment(ctx, hash, invoice)
 	switch {
 	case errors.Is(err, lightning.ErrPaymentNotFound) && time.Since(created) > lnurl.PayTimeout:
 		payment = lightning.Payment{Status: lightning.PaymentFailed}
@@ -519,7 +535,8 @@ func (h *Handler) refresh(ctx context.Context, k key) Payment {
 		}
 		payment = lightning.Payment{Status: lightning.PaymentPending}
 	}
-	return h.complete(k, payment)
+	h.mu.Lock()
+	return h.completeLocked(k, rec, payment)
 }
 
 // handleGet handles GET /payments/{id}.

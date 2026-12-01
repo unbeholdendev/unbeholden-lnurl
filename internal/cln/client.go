@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -171,13 +172,22 @@ func (c *Client) LookupInvoice(ctx context.Context, paymentHash []byte) (lightni
 	return invoice, nil
 }
 
-// SendPayment pays a BOLT-11 invoice, spending at most maxFeeMsat in fees.
-// An error wrapping lightning.ErrPaymentFailed means the payment definitely
-// failed; any other error leaves the outcome unknown. Cancelling ctx stops
+// SendPayment pays a BOLT-11 invoice whose hash is paymentHash, spending at
+// most maxFeeMsat in fees. An error wrapping lightning.ErrPaymentFailed means
+// the payment definitely failed or the node has already paid or is paying the
+// hash; any other error leaves the outcome unknown. Cancelling ctx stops
 // waiting but does not stop the payment.
-func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int64) (lightning.Payment, error) {
+func (c *Client) SendPayment(ctx context.Context, bolt11 string, paymentHash []byte, maxFeeMsat int64) (lightning.Payment, error) {
+	earlier, err := c.listPays(ctx, map[string]any{"payment_hash": hex.EncodeToString(paymentHash)}, "")
+	switch {
+	case err == nil && earlier.Status != lightning.PaymentFailed:
+		return lightning.Payment{}, fmt.Errorf("%w: hash already paid or being paid", lightning.ErrPaymentFailed)
+	case err != nil && !errors.Is(err, lightning.ErrPaymentNotFound):
+		return lightning.Payment{}, fmt.Errorf("%w: check earlier payments: %w", lightning.ErrPaymentFailed, err)
+	}
+
 	var paid pay
-	err := c.call(ctx, "pay", map[string]any{
+	err = c.call(ctx, "pay", map[string]any{
 		"bolt11":    bolt11,
 		"maxfee":    maxFeeMsat,
 		"retry_for": 60,
@@ -194,7 +204,7 @@ func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int6
 
 	// pay answered with an error, so it no longer runs, but parts it sent may
 	// still be in flight or have settled.
-	payment, lerr := c.listPays(ctx, map[string]any{"bolt11": bolt11})
+	payment, lerr := c.listPays(ctx, map[string]any{"bolt11": bolt11}, "")
 	switch {
 	case errors.Is(lerr, lightning.ErrPaymentNotFound) || lerr == nil && payment.Status == lightning.PaymentFailed:
 		return lightning.Payment{}, fmt.Errorf("%w: %w", lightning.ErrPaymentFailed, err)
@@ -206,15 +216,17 @@ func (c *Client) SendPayment(ctx context.Context, bolt11 string, maxFeeMsat int6
 	return payment, nil
 }
 
-// LookupPayment returns the outgoing payment for paymentHash, or
-// lightning.ErrPaymentNotFound.
-func (c *Client) LookupPayment(ctx context.Context, paymentHash []byte) (lightning.Payment, error) {
-	return c.listPays(ctx, map[string]any{"payment_hash": hex.EncodeToString(paymentHash)})
+// LookupPayment returns the outgoing payment of bolt11, whose hash is
+// paymentHash, or lightning.ErrPaymentNotFound. An empty bolt11 matches any
+// payment of the hash.
+func (c *Client) LookupPayment(ctx context.Context, paymentHash []byte, bolt11 string) (lightning.Payment, error) {
+	return c.listPays(ctx, map[string]any{"payment_hash": hex.EncodeToString(paymentHash)}, bolt11)
 }
 
 // pay is a payment as pay and listpays report it.
 type pay struct {
 	Status          string `json:"status"`
+	Bolt11          string `json:"bolt11"`
 	PaymentPreimage string `json:"payment_preimage"`
 	Preimage        string `json:"preimage"`
 	AmountMsat      int64  `json:"amount_msat"`
@@ -229,13 +241,17 @@ func (p pay) payment() (lightning.Payment, error) {
 	return lightning.Payment{Status: lightning.PaymentSucceeded, Preimage: preimage, FeeMsat: p.AmountSentMsat - p.AmountMsat}, nil
 }
 
-// listPays returns the outcome of the attempts listpays reports for filter.
-func (c *Client) listPays(ctx context.Context, filter map[string]any) (lightning.Payment, error) {
+// listPays returns the outcome of the attempts listpays reports for filter,
+// counting only those of bolt11 unless it is empty.
+func (c *Client) listPays(ctx context.Context, filter map[string]any, bolt11 string) (lightning.Payment, error) {
 	var resp struct {
 		Pays []pay `json:"pays"`
 	}
 	if err := c.call(ctx, "listpays", filter, &resp); err != nil {
 		return lightning.Payment{}, err
+	}
+	if bolt11 != "" {
+		resp.Pays = slices.DeleteFunc(resp.Pays, func(p pay) bool { return !strings.EqualFold(p.Bolt11, bolt11) })
 	}
 	if len(resp.Pays) == 0 {
 		return lightning.Payment{}, lightning.ErrPaymentNotFound

@@ -28,7 +28,7 @@ type Publisher struct {
 // since relays are named by whoever sends a zap request. With a proxy,
 // address filtering and name resolution are left to the proxy.
 func NewPublisher(proxy ...*url.URL) *Publisher {
-	netDialer := &net.Dialer{Timeout: publishTimeout, Control: publicOnly}
+	netDialer := &net.Dialer{Timeout: publishTimeout, Control: PublicOnly}
 	dialer := &websocket.Dialer{
 		NetDialContext:   netDialer.DialContext,
 		HandshakeTimeout: publishTimeout,
@@ -52,7 +52,9 @@ func NewPublisher(proxy ...*url.URL) *Publisher {
 
 var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 
-func publicOnly(_, address string, _ syscall.RawConn) error {
+// PublicOnly is a net.Dialer Control function that refuses addresses that are
+// not public, such as loopback, private and link-local ones.
+func PublicOnly(_, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return err

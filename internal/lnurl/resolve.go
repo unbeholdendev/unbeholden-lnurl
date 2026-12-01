@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 
 	"unbeholden-lnurl/internal/bolt11"
+	"unbeholden-lnurl/internal/nostr"
 )
 
 var addressUser = regexp.MustCompile(`^[a-z0-9._+-]+$`)
@@ -29,11 +31,15 @@ type Resolver struct {
 }
 
 // NewResolver returns a Resolver that accepts invoices for network and
-// connects through proxy, if set. Onion addresses need a proxy.
+// connects through proxy, if set. Without a proxy it connects only to public
+// addresses. Onion addresses need a proxy.
 func NewResolver(proxy *url.URL, network *chaincfg.Params) *Resolver {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if proxy != nil {
 		transport.Proxy = http.ProxyURL(proxy)
+	} else {
+		transport.Proxy = nil
+		transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: nostr.PublicOnly}).DialContext
 	}
 	return &Resolver{
 		client: &http.Client{
